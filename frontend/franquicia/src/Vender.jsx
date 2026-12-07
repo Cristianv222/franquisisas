@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   ShoppingCart, Plus, Minus, Check, AlertCircle, Banknote, ArrowLeftRight,
-  QrCode, CreditCard, User, UserPlus, X, Utensils, ShoppingBag, Search,
+  QrCode, CreditCard, User, UserPlus, X, Utensils, ShoppingBag, Search, Bike, PackageOpen,
 } from "lucide-react";
 import { api } from "./api";
+import { esAdminFranquicia } from "./auth";
 import { Card, Button, Select, Modal, Field, Input } from "./ui";
 import MesaFigura from "./MesaFigura";
 
@@ -14,7 +15,7 @@ const METODOS = [
   ["TARJETA", "Tarjeta", CreditCard],
 ];
 
-export default function Vender() {
+export default function Vender({ irA }) {
   const [items, setItems] = useState([]);
   const [cart, setCart] = useState({});
   const [metodo, setMetodo] = useState("EFECTIVO");
@@ -23,8 +24,13 @@ export default function Vender() {
   const [mesas, setMesas] = useState([]);
 
   // Entrega
-  const [entrega, setEntrega] = useState("MESA"); // MESA | LLEVAR
+  const [entrega, setEntrega] = useState("MESA"); // MESA | LLEVAR | DOMICILIO
   const [mesa, setMesa] = useState("");
+
+  // Tarifa de envases (para llevar / domicilio). undefined = cargando, null = sin configurar.
+  const [tarifa, setTarifa] = useState(undefined);
+  const [avisoEnvase, setAvisoEnvase] = useState(false);
+  const admin = esAdminFranquicia();
 
   // Cliente
   const [cliente, setCliente] = useState(null); // null = Consumidor Final
@@ -34,13 +40,18 @@ export default function Vender() {
   const [nuevo, setNuevo] = useState({ cedula: "", nombre: "", telefono: "" });
   const [regMsg, setRegMsg] = useState("");
 
-  const hoy = new Date().toISOString().slice(0, 10);
+  // Fecha local del equipo (no UTC): toISOString() daría "mañana" después de las 7 pm en Ecuador.
+  const d0 = new Date();
+  const hoy = `${d0.getFullYear()}-${String(d0.getMonth() + 1).padStart(2, "0")}-${String(d0.getDate()).padStart(2, "0")}`;
 
   async function cargar() {
     const i = await api.get("/franquicias/items/disponibles/");
     setItems(i.ok ? await i.json() : []);
     const m = await api.get("/franquicias/mesas/");
     setMesas(m.ok ? (await m.json()).map((x) => ({ ...x, pos_x: Number(x.pos_x), pos_y: Number(x.pos_y) })) : []);
+    const fr = await api.get("/franquicias/franquicias/mia/");
+    if (fr.ok) { const d = await fr.json(); setTarifa(d.tarifa_envase == null ? null : Number(d.tarifa_envase)); }
+    else setTarifa(null);
   }
   useEffect(() => { cargar(); }, []);
 
@@ -57,7 +68,19 @@ export default function Vender() {
   const add = (id) => setCart((c) => ({ ...c, [id]: (c[id] || 0) + 1 }));
   const sub = (id) => setCart((c) => { const n = { ...c }; n[id] = (n[id] || 0) - 1; if (n[id] <= 0) delete n[id]; return n; });
   const lineas = Object.entries(cart).map(([id, q]) => ({ item: Number(id), cantidad: q }));
-  const total = lineas.reduce((a, l) => { const it = items.find((i) => i.id === l.item); return a + (it ? Number(it.precio) * l.cantidad : 0); }, 0);
+  const subtotal = lineas.reduce((a, l) => { const it = items.find((i) => i.id === l.item); return a + (it ? Number(it.precio) * l.cantidad : 0); }, 0);
+  // Para llevar y domicilio llevan el cargo fijo de envases configurado por la franquicia.
+  const envase = entrega !== "MESA" && tarifa != null ? tarifa : 0;
+  const total = subtotal + envase;
+
+  // Para llevar / domicilio exigen tener la tarifa configurada; si no, se avisa y no se deja seleccionar.
+  function elegirEntrega(tipo) {
+    if (tipo !== "MESA") {
+      if (tarifa === undefined) return;               // aún cargando
+      if (tarifa === null) { setAvisoEnvase(true); return; }
+    }
+    setEntrega(tipo);
+  }
 
   const vuelto = useMemo(() => {
     const r = parseFloat(recibido);
@@ -83,6 +106,7 @@ export default function Vender() {
   async function vender() {
     setMsg(null);
     if (lineas.length === 0) { setMsg({ err: "Agrega al menos un producto." }); return; }
+    if (entrega !== "MESA" && tarifa == null) { setAvisoEnvase(true); return; }
     if (entrega === "MESA" && mesas.length > 0 && !mesa) { setMsg({ err: "Selecciona la mesa en el croquis." }); return; }
     if (metodo === "EFECTIVO" && recibido !== "" && vuelto < 0) { setMsg({ err: "El monto recibido no cubre el total." }); return; }
 
@@ -107,6 +131,8 @@ export default function Vender() {
       });
       setCart({}); setRecibido(""); setMesa(""); setCliente(null);
       cargar();
+    } else if (d.codigo === "tarifa_envase_no_configurada") {
+      setTarifa(null); setEntrega("MESA"); setAvisoEnvase(true);
     } else setMsg({ err: d.detail || JSON.stringify(d) });
   }
 
@@ -156,8 +182,9 @@ export default function Vender() {
         {/* Entrega */}
         <div className="mb-3">
           <div className="mb-1 flex gap-2">
-            <button onClick={() => setEntrega("MESA")} className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-sm ${entrega === "MESA" ? "border-brand bg-brand/10 text-brand" : "border-sand text-ink/60"}`}><Utensils size={14} /> Mesa</button>
-            <button onClick={() => setEntrega("LLEVAR")} className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-sm ${entrega === "LLEVAR" ? "border-brand bg-brand/10 text-brand" : "border-sand text-ink/60"}`}><ShoppingBag size={14} /> Para llevar</button>
+            {[["MESA", "Mesa", Utensils], ["LLEVAR", "Para llevar", ShoppingBag], ["DOMICILIO", "Domicilio", Bike]].map(([k, l, Icon]) => (
+              <button key={k} onClick={() => elegirEntrega(k)} className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-sm ${entrega === k ? "border-brand bg-brand/10 text-brand" : "border-sand text-ink/60"}`}><Icon size={14} /> {l}</button>
+            ))}
           </div>
           {entrega === "MESA" && (
             mesas.length > 0 ? (
@@ -274,6 +301,11 @@ export default function Vender() {
 
        {/* Pie fijo: el total y el boton de cobrar siempre a la vista */}
        <div className="shrink-0 border-t border-sand bg-white p-5">
+        {envase > 0 && (
+          <div className="mb-1 flex items-center justify-between text-sm text-ink/60">
+            <span>Envases ({entrega === "DOMICILIO" ? "domicilio" : "para llevar"})</span><span>${envase.toFixed(2)}</span>
+          </div>
+        )}
         <div className="mb-3 flex items-center justify-between">
           <span className="text-ink/60">Total</span>
           <span className="text-2xl font-bold">${total.toFixed(2)}</span>
@@ -284,6 +316,27 @@ export default function Vender() {
         {msg?.err && <p className="mt-3 text-sm text-red-500">{msg.err}</p>}
        </div>
       </Card>
+
+      {/* Aviso: falta configurar la tarifa de envases */}
+      <Modal
+        open={avisoEnvase}
+        onClose={() => setAvisoEnvase(false)}
+        title="Falta configurar la tarifa de envases"
+        size="md"
+        footer={
+          <>
+            <Button variant="ghost" onClick={() => setAvisoEnvase(false)}>{admin ? "Ahora no" : "Entendido"}</Button>
+            {admin && <Button onClick={() => { setAvisoEnvase(false); irA?.("config", "envase"); }}><PackageOpen size={16} /> Configurar</Button>}
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <p>Para vender <b>para llevar</b> o a <b>domicilio</b> primero hay que definir cuánto se cobra por los envases.</p>
+          {admin
+            ? <p className="text-ink/60">Pulsa <b>Configurar</b> y te llevamos directo a <b>Configuración › Tarifa de envases</b>.</p>
+            : <p className="rounded-lg bg-amber-50 px-3 py-2 text-amber-700">Pídele al administrador de la franquicia que la configure en <b>Configuración › Tarifa de envases</b>.</p>}
+        </div>
+      </Modal>
 
       {/* Modal registrar cliente */}
       <Modal

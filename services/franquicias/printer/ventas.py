@@ -51,9 +51,12 @@ def _datos_de_impresion(venta):
         for d in detalles
     ]
     total = float(venta.monto_total)
+    envase = float(venta.costo_envase or 0)
 
     if venta.tipo_entrega == "LLEVAR":
         mesa = "PARA LLEVAR"
+    elif venta.tipo_entrega == "DOMICILIO":
+        mesa = "DOMICILIO"
     else:
         mesa = str(venta.mesa) if venta.mesa else "N/A"
 
@@ -71,7 +74,8 @@ def _datos_de_impresion(venta):
         "customer_name": cliente,
         "table_number": mesa,
         "items": items,
-        "subtotal": total,
+        "subtotal": round(total - envase, 2),   # solo productos
+        "envase": envase,
         "discount": 0,
         "total": total,
         "notes": "",

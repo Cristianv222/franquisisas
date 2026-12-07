@@ -1,9 +1,12 @@
+from decimal import Decimal, InvalidOperation
+
 from django.db import transaction
 from django.db.models import ProtectedError
 from django.db.models import Count, F, Q, Sum
 from rest_framework import mixins, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.pagination import PageNumberPagination
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -13,8 +16,11 @@ from core.permissions import (
     EsAdminFranquicia,
     EsFranquicia,
 )
+from django.http import HttpResponse
+from django.utils import timezone
+from django.utils.dateparse import parse_date
 
-from . import services
+from . import reportes, services
 from .models import (
     Cliente,
     Franquicia,
@@ -26,12 +32,14 @@ from .models import (
     Mesa,
     MovimientoInventario,
     Receta,
+    RegistroAuditoria,
     Solicitud,
     SolicitudInsumo,
     Sucursal,
     Venta,
 )
 from .serializers import (
+    AuditoriaSerializer,
     ClienteSerializer,
     CrearVentaSerializer,
     FranquiciaMenuSerializer,
@@ -76,6 +84,7 @@ class FranquiciaViewSet(viewsets.ModelViewSet):
                 {"detail": "Franquicia no encontrada."},
                 status=status.HTTP_404_NOT_FOUND,
             )
+        campos = []
         num = request.data.get("num_mesas")
         if num is not None:
             try:
@@ -85,7 +94,25 @@ class FranquiciaViewSet(viewsets.ModelViewSet):
                     {"detail": "num_mesas inválido."},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
-            f.save(update_fields=["num_mesas", "actualizado_en"])
+            campos.append("num_mesas")
+        if "tarifa_envase" in request.data:
+            bruto = request.data.get("tarifa_envase")
+            if bruto in (None, ""):
+                f.tarifa_envase = None  # vuelve a "sin configurar"
+            else:
+                try:
+                    tarifa = Decimal(str(bruto))
+                except InvalidOperation:
+                    tarifa = None
+                if tarifa is None or tarifa < 0 or tarifa > Decimal("99999.99"):
+                    return Response(
+                        {"detail": "La tarifa de envases debe ser un monto de 0 o más."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                f.tarifa_envase = tarifa.quantize(Decimal("0.01"))
+            campos.append("tarifa_envase")
+        if campos:
+            f.save(update_fields=[*campos, "actualizado_en"])
         return Response(FranquiciaSerializer(f).data)
 
 
@@ -337,6 +364,12 @@ class MesaViewSet(viewsets.ModelViewSet):
 
 
 # ---------------- Ventas: franquicia registra las suyas ----------------
+class PaginacionVentas(PageNumberPagination):
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+
 class VentaViewSet(
     mixins.ListModelMixin,
     mixins.RetrieveModelMixin,
@@ -347,10 +380,66 @@ class VentaViewSet(
 
     def get_queryset(self):
         u = self.request.user
-        qs = Venta.objects.prefetch_related("detalles").all().order_by("-creado_en")
+        qs = (
+            Venta.objects.select_related("cliente")
+            .prefetch_related("detalles__item")
+            .order_by("-creado_en")
+        )
         if getattr(u, "role", None) == "FRANQUICIA":
             qs = qs.filter(franquicia_id=u.franquicia_id)
         return qs
+
+    def _filtrar(self, qs):
+        """Filtros del listado: ?desde=&hasta=&q=&estado=&metodo_pago=&tipo_entrega=&vendedor="""
+        p = self.request.query_params
+
+        estado = p.get("estado", "activas")  # activas | anuladas | todas
+        if estado == "activas":
+            qs = qs.filter(anulada=False)
+        elif estado == "anuladas":
+            qs = qs.filter(anulada=True)
+
+        desde = parse_date(p.get("desde", "") or "")
+        hasta = parse_date(p.get("hasta", "") or "")
+        if desde:
+            qs = qs.filter(fecha_venta__gte=desde)
+        if hasta:
+            qs = qs.filter(fecha_venta__lte=hasta)
+
+        if p.get("metodo_pago"):
+            qs = qs.filter(metodo_pago=p["metodo_pago"])
+        if p.get("tipo_entrega"):
+            qs = qs.filter(tipo_entrega=p["tipo_entrega"])
+        if p.get("vendedor"):
+            qs = qs.filter(vendedor_nombre__iexact=p["vendedor"])
+
+        q = (p.get("q") or "").strip()
+        if q:
+            cond = (
+                Q(cliente__nombre__icontains=q)
+                | Q(cliente__cedula__icontains=q)
+                | Q(vendedor_nombre__icontains=q)
+            )
+            if q.lstrip("#").isdigit():
+                cond |= Q(numero_orden=int(q.lstrip("#")))
+            qs = qs.filter(cond)
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        qs = self._filtrar(self.get_queryset())
+        # Con ?page= se pagina (pantalla de Órdenes). Sin él, lista completa
+        # (compatibilidad con el dashboard del admin).
+        if "page" in request.query_params:
+            paginador = PaginacionVentas()
+            pagina = paginador.paginate_queryset(qs, request, view=self)
+            resp = paginador.get_paginated_response(
+                self.get_serializer(pagina, many=True).data
+            )
+            resp.data["total_monto"] = str(
+                qs.filter(anulada=False).aggregate(m=Sum("monto_total"))["m"] or 0
+            )
+            return resp
+        return Response(self.get_serializer(qs, many=True).data)
 
     def create(self, request, *args, **kwargs):
         entrada = CrearVentaSerializer(data=request.data)
@@ -378,6 +467,8 @@ class VentaViewSet(
             mesa=datos.get("mesa"),
             tipo_entrega=datos.get("tipo_entrega", Venta.TipoEntrega.MESA),
             monto_recibido=datos.get("monto_recibido"),
+            vendedor_id=getattr(u, "id", "") or "",
+            vendedor_nombre=getattr(u, "username", "") or "",
         )
         # La venta ya está guardada. Imprimir (comanda + ticket) es aparte: si falla,
         # no afecta la venta; el POS recibe el resultado para avisar al cajero.
@@ -386,6 +477,37 @@ class VentaViewSet(
         respuesta = VentaSerializer(venta).data
         respuesta["impresion"] = imprimir_venta(venta)
         return Response(respuesta, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=["post"], permission_classes=[EsAdminFranquicia | EsAdmin])
+    def anular(self, request, pk=None):
+        """Anula una orden errónea (no la borra): queda auditada y repone el stock."""
+        u = request.user
+        venta = services.anular_venta(
+            venta_id=pk,
+            motivo=request.data.get("motivo", ""),
+            usuario_id=getattr(u, "id", ""),
+            usuario_nombre=getattr(u, "username", ""),
+            franquicia_id=u.franquicia_id if getattr(u, "role", None) == "FRANQUICIA" else None,
+        )
+        return Response(VentaSerializer(venta).data)
+
+
+class AuditoriaViewSet(mixins.ListModelMixin, viewsets.GenericViewSet):
+    """Bitácora de acciones sensibles (anulaciones). Solo administradores."""
+
+    serializer_class = AuditoriaSerializer
+    permission_classes = [EsAdminFranquicia | EsAdmin]
+    pagination_class = PaginacionVentas
+
+    def get_queryset(self):
+        u = self.request.user
+        qs = RegistroAuditoria.objects.all().order_by("-creado_en")
+        if getattr(u, "role", None) == "FRANQUICIA":
+            qs = qs.filter(franquicia_id=u.franquicia_id)
+        accion = self.request.query_params.get("accion")
+        if accion:
+            qs = qs.filter(accion=accion)
+        return qs
 
 
 # ---------------- Solicitudes: la franquicia pide, el admin resuelve ----------------
@@ -493,7 +615,7 @@ class _BaseReporteView(APIView):
 
 class ReporteVentasView(_BaseReporteView):
     def get(self, request):
-        qs = Venta.objects.all()
+        qs = Venta.objects.filter(anulada=False)
         fid = self._franquicia_id(request)
         if fid:
             qs = qs.filter(franquicia_id=fid)
@@ -509,11 +631,54 @@ class ReporteVentasView(_BaseReporteView):
         )
 
 
+def _periodo(request):
+    """?desde=&hasta= (YYYY-MM-DD). Sin ellos: hoy (hora de Ecuador). Valida el rango."""
+    from zoneinfo import ZoneInfo
+    from django.conf import settings
+
+    hoy = timezone.now().astimezone(ZoneInfo(settings.PRINT_TIMEZONE)).date()
+    desde = parse_date(request.query_params.get("desde") or "") or hoy
+    hasta = parse_date(request.query_params.get("hasta") or "") or desde
+    if hasta < desde:
+        desde, hasta = hasta, desde
+    if (hasta - desde).days > 366:
+        raise ValidationError({"detail": "El rango máximo es de un año."})
+    return desde, hasta
+
+
+class ReporteResumenView(_BaseReporteView):
+    """Resumen detallado por período: ventas, métodos de pago, más vendidos, vendedores, etc."""
+
+    def get(self, request):
+        desde, hasta = _periodo(request)
+        fid = self._franquicia_id(request)
+        return Response(reportes.resumen(fid, desde, hasta))
+
+
+class ReporteResumenPDFView(_BaseReporteView):
+    """El mismo resumen, exportado a PDF."""
+
+    def get(self, request):
+        desde, hasta = _periodo(request)
+        fid = self._franquicia_id(request)
+        datos = reportes.resumen(fid, desde, hasta)
+        pdf = reportes.pdf_resumen(
+            datos, reportes.nombre_franquicia(fid), getattr(request.user, "username", "") or ""
+        )
+        nombre = (
+            f"reporte-ventas-{desde.isoformat()}.pdf" if desde == hasta
+            else f"reporte-ventas-{desde.isoformat()}_{hasta.isoformat()}.pdf"
+        )
+        resp = HttpResponse(pdf, content_type="application/pdf")
+        resp["Content-Disposition"] = f'attachment; filename="{nombre}"'
+        return resp
+
+
 class ReporteConsumoView(_BaseReporteView):
     def get(self, request):
         qs = MovimientoInventario.objects.filter(
             tipo=MovimientoInventario.Tipo.SALIDA
-        )
+        ).exclude(venta__anulada=True)
         fid = self._franquicia_id(request)
         if fid:
             qs = qs.filter(franquicia_id=fid)
@@ -534,7 +699,7 @@ class ReportePorFranquiciaView(APIView):
     def get(self, request):
         agg = {
             d["franquicia_id"]: d
-            for d in Venta.objects.values("franquicia_id").annotate(
+            for d in Venta.objects.filter(anulada=False).values("franquicia_id").annotate(
                 cantidad=Count("id"), monto=Sum("monto_total")
             )
         }

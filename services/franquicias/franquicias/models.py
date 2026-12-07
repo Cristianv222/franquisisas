@@ -27,6 +27,12 @@ class Franquicia(ModeloBase):
     )
     # Nº de mesas del local (lo configura el propio franquiciado). 0 = sin mesas.
     num_mesas = models.PositiveIntegerField(default=0)
+    # Tarifa de envases que se suma a cada orden "para llevar" o "domicilio".
+    # NULL = aún no configurada (el POS no deja vender para llevar/domicilio);
+    # 0 = configurada y sin cobro.
+    tarifa_envase = models.DecimalField(
+        max_digits=8, decimal_places=2, null=True, blank=True
+    )
 
     class Meta:
         db_table = "franquicia"
@@ -304,6 +310,7 @@ class Venta(ModeloBase):
     class TipoEntrega(models.TextChoices):
         MESA = "MESA", "En mesa"
         LLEVAR = "LLEVAR", "Para llevar"
+        DOMICILIO = "DOMICILIO", "Domicilio"
 
     franquicia_id = models.BigIntegerField()
     numero_orden = models.PositiveIntegerField(null=True, blank=True)  # continuo por franquicia
@@ -333,6 +340,19 @@ class Venta(ModeloBase):
     monto_recibido = models.DecimalField(
         max_digits=12, decimal_places=2, null=True, blank=True
     )  # efectivo recibido (para el vuelto)
+    # Cargo por envases (para llevar / domicilio). Ya está incluido en monto_total.
+    costo_envase = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+
+    # Quién registró la venta (claims del token; sirve para reportes por vendedor).
+    vendedor_id = models.CharField(max_length=64, blank=True, default="")
+    vendedor_nombre = models.CharField(max_length=150, blank=True, default="")
+
+    # Anulación: la orden NUNCA se borra; queda marcada y auditada.
+    anulada = models.BooleanField(default=False)
+    anulada_en = models.DateTimeField(null=True, blank=True)
+    anulada_por_id = models.CharField(max_length=64, blank=True, default="")
+    anulada_por_nombre = models.CharField(max_length=150, blank=True, default="")
+    motivo_anulacion = models.CharField(max_length=255, blank=True, default="")
 
     class Meta:
         db_table = "venta"
@@ -505,4 +525,27 @@ class SolicitudInsumo(ModeloBase):
                 condition=models.Q(cantidad__gt=0),
                 name="ck_solic_insumo_cant_pos",
             ),
+        ]
+
+
+class RegistroAuditoria(ModeloBase):
+    """
+    Bitácora de acciones sensibles (solo se agrega, nunca se edita ni se borra).
+    Guarda una "foto" de lo ocurrido para que el registro siga siendo válido aunque
+    los datos originales cambien.
+    """
+
+    franquicia_id = models.BigIntegerField(null=True, blank=True)
+    accion = models.CharField(max_length=40)  # p. ej. "VENTA_ANULADA"
+    entidad = models.CharField(max_length=40)  # p. ej. "venta"
+    entidad_id = models.BigIntegerField(null=True, blank=True)
+    usuario_id = models.CharField(max_length=64, blank=True, default="")
+    usuario_nombre = models.CharField(max_length=150, blank=True, default="")
+    detalle = models.JSONField(default=dict, blank=True)
+
+    class Meta:
+        db_table = "auditoria"
+        ordering = ["-creado_en"]
+        indexes = [
+            models.Index(fields=["franquicia_id", "creado_en"], name="ix_audit_franq_fecha"),
         ]

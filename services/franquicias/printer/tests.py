@@ -359,10 +359,16 @@ class ImpresionAlVenderTests(APITestCase):
         self.assertIn("3.00", ticket.content)
         self.assertTrue(ticket.open_cash_drawer)
 
-    def test_para_llevar(self):
-        self._vender(tipo_entrega="LLEVAR", mesa=None)
+    def test_para_llevar_cobra_envase_y_sale_en_el_ticket(self):
+        from franquicias.models import Franquicia
+        Franquicia.objects.create(id=1, nombre="Local", tarifa_envase="0.50")
+        r = self._vender(tipo_entrega="LLEVAR", mesa=None)
+        self.assertEqual(r.status_code, 201, r.content)
         comanda = PrintJob.objects.get(document_type="kitchen_order").content
+        ticket = PrintJob.objects.get(document_type="receipt").content
         self.assertIn("PARA LLEVAR", comanda)
+        self.assertIn("Envases", ticket)
+        self.assertIn("7.50", ticket)   # 2 x 3.50 + 0.50 de envase
 
     def test_sin_impresora_la_venta_se_guarda_igual(self):
         from franquicias.models import Venta

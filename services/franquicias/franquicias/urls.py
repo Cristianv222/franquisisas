@@ -16,6 +16,7 @@ router.register("inventario", views.InventarioViewSet, basename="inventario")
 router.register("clientes", views.ClienteViewSet, basename="cliente")
 router.register("mesas", views.MesaViewSet, basename="mesa")
 router.register("ventas", views.VentaViewSet, basename="venta")
+router.register("auditoria", views.AuditoriaViewSet, basename="auditoria")
 router.register("solicitudes", views.SolicitudViewSet, basename="solicitud")
 router.register(
     "solicitudes-insumo", views.SolicitudInsumoViewSet, basename="solicitud-insumo"
@@ -24,6 +25,8 @@ router.register(
 urlpatterns = [
     path("", include(router.urls)),
     path("reportes/ventas/", views.ReporteVentasView.as_view()),
+    path("reportes/resumen/", views.ReporteResumenView.as_view()),
+    path("reportes/resumen/pdf/", views.ReporteResumenPDFView.as_view()),
     path("reportes/consumo/", views.ReporteConsumoView.as_view()),
     path("reportes/stock/", views.ReporteStockView.as_view()),
     path("reportes/por-franquicia/", views.ReportePorFranquiciaView.as_view()),
