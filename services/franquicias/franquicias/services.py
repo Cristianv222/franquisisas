@@ -3,7 +3,8 @@ from decimal import Decimal
 
 from django.db import transaction
 from django.db.models import Max
-from rest_framework.exceptions import ValidationError
+from django.utils import timezone
+from rest_framework.exceptions import NotFound, ValidationError
 
 from core.email import enviar_alerta_stock
 
@@ -16,6 +17,7 @@ from .models import (
     Item,
     MateriaPrima,
     MovimientoInventario,
+    RegistroAuditoria,
     Sucursal,
     Venta,
 )
@@ -113,7 +115,7 @@ def transferir_a_franquicia(*, franquicia_id, materia_prima_id, cantidad, umbral
 @transaction.atomic
 def registrar_venta(*, franquicia_id, sucursal_id, fecha_venta, metodo_pago, lineas,
                     cliente_id=None, mesa=None, tipo_entrega=Venta.TipoEntrega.MESA,
-                    monto_recibido=None):
+                    monto_recibido=None, vendedor_id="", vendedor_nombre=""):
     if not lineas:
         raise ValidationError({"detalles": "Debe incluir al menos una línea."})
 
@@ -149,6 +151,22 @@ def registrar_venta(*, franquicia_id, sucursal_id, fecha_venta, metodo_pago, lin
             consumo[receta.materia_prima_id] = consumo.get(
                 receta.materia_prima_id, Decimal("0")
             ) + receta.cantidad * cantidad
+
+    # Envases: las órdenes para llevar / domicilio llevan un cargo fijo configurado por la
+    # franquicia. Si aún no lo configuró (NULL), no se puede vender de esta forma.
+    costo_envase = Decimal("0")
+    if tipo_entrega in (Venta.TipoEntrega.LLEVAR, Venta.TipoEntrega.DOMICILIO):
+        franquicia = Franquicia.objects.filter(pk=franquicia_id).first()
+        tarifa = franquicia.tarifa_envase if franquicia else None
+        if tarifa is None:
+            raise ValidationError(
+                {
+                    "detail": "Configura la tarifa de envases antes de vender para llevar o a domicilio.",
+                    "codigo": "tarifa_envase_no_configurada",
+                }
+            )
+        costo_envase = tarifa
+        total += costo_envase
 
     # Bloqueo por stock: se valida contra el inventario (con lock de filas).
     inventarios = {
@@ -193,11 +211,14 @@ def registrar_venta(*, franquicia_id, sucursal_id, fecha_venta, metodo_pago, lin
         sucursal_id=sucursal_id,
         cliente_id=cliente_id,
         tipo_entrega=tipo_entrega or Venta.TipoEntrega.MESA,
-        mesa=mesa if tipo_entrega != Venta.TipoEntrega.LLEVAR else None,
+        mesa=mesa if tipo_entrega == Venta.TipoEntrega.MESA else None,
         fecha_venta=fecha_venta,
         metodo_pago=metodo_pago,
         monto_total=total,
         monto_recibido=recibido,
+        costo_envase=costo_envase,
+        vendedor_id=str(vendedor_id or ""),
+        vendedor_nombre=vendedor_nombre or "",
     )
     DetalleVenta.objects.bulk_create(
         [
@@ -242,3 +263,82 @@ def _alertar_stock_bajo(franquicia_id, inventarios_bajos):
         for i in inventarios_bajos
     )
     enviar_alerta_stock(fr.email, fr.nombre, detalle)
+
+
+@transaction.atomic
+def anular_venta(*, venta_id, motivo, usuario_id, usuario_nombre, franquicia_id=None):
+    """
+    Anula una orden errónea. NO la borra: queda marcada (quién, cuándo, por qué), se
+    repone el stock que consumió y se deja una "foto" en la auditoría. Las órdenes
+    anuladas no cuentan en los reportes.
+    """
+    motivo = (motivo or "").strip()
+    if len(motivo) < 3:
+        raise ValidationError({"motivo": "Indica el motivo de la anulación."})
+
+    qs = Venta.objects.select_for_update().filter(pk=venta_id)
+    if franquicia_id is not None:
+        qs = qs.filter(franquicia_id=franquicia_id)
+    venta = qs.first()
+    if venta is None:
+        raise NotFound("Orden no encontrada.")
+    if venta.anulada:
+        raise ValidationError({"detail": "Esta orden ya está anulada."})
+
+    numero = venta.numero_orden or venta.id
+
+    # Reponer el stock que la venta descontó.
+    for mov in venta.movimientos.filter(tipo=MovimientoInventario.Tipo.SALIDA):
+        inv = (
+            Inventario.objects.select_for_update()
+            .filter(franquicia_id=venta.franquicia_id, materia_prima_id=mov.materia_prima_id)
+            .first()
+        )
+        if inv is None:
+            continue
+        inv.cantidad_actual = inv.cantidad_actual + mov.cantidad
+        inv.save(update_fields=["cantidad_actual", "actualizado_en"])
+        MovimientoInventario.objects.create(
+            franquicia_id=venta.franquicia_id,
+            materia_prima_id=mov.materia_prima_id,
+            tipo=MovimientoInventario.Tipo.ENTRADA,
+            cantidad=mov.cantidad,
+            venta=venta,
+            motivo=f"Anulación de la orden #{numero}",
+        )
+
+    venta.anulada = True
+    venta.anulada_en = timezone.now()
+    venta.anulada_por_id = str(usuario_id or "")
+    venta.anulada_por_nombre = usuario_nombre or ""
+    venta.motivo_anulacion = motivo[:255]
+    venta.save(
+        update_fields=[
+            "anulada", "anulada_en", "anulada_por_id", "anulada_por_nombre",
+            "motivo_anulacion", "actualizado_en",
+        ]
+    )
+
+    RegistroAuditoria.objects.create(
+        franquicia_id=venta.franquicia_id,
+        accion="VENTA_ANULADA",
+        entidad="venta",
+        entidad_id=venta.id,
+        usuario_id=str(usuario_id or ""),
+        usuario_nombre=usuario_nombre or "",
+        detalle={
+            "numero_orden": numero,
+            "monto_total": str(venta.monto_total),
+            "metodo_pago": venta.metodo_pago,
+            "tipo_entrega": venta.tipo_entrega,
+            "mesa": venta.mesa,
+            "fecha_venta": str(venta.fecha_venta),
+            "vendedor": venta.vendedor_nombre,
+            "motivo": motivo,
+            "items": [
+                {"nombre": d.item.nombre, "cantidad": d.cantidad, "subtotal": str(d.subtotal)}
+                for d in venta.detalles.select_related("item")
+            ],
+        },
+    )
+    return venta

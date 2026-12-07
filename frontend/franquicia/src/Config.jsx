@@ -1,18 +1,56 @@
 import { useEffect, useRef, useState } from "react";
-import { Settings, Plus, Check, Trash2, Grip } from "lucide-react";
+import { Settings, Plus, Check, Trash2, Grip, PackageOpen } from "lucide-react";
 import { api } from "./api";
 import { Card, Button, Field, Input, Select } from "./ui";
 import MesaFigura from "./MesaFigura";
 
 const FORMAS = [["CUADRADA", "Cuadrada"], ["REDONDA", "Redonda"], ["BARRA", "Barra"]];
 
-export default function Config() {
+export default function Config({ foco }) {
   const [mesas, setMesas] = useState([]);
   const [sel, setSel] = useState(null); // key de la mesa seleccionada
   const [msg, setMsg] = useState("");
   const [cargando, setCargando] = useState(true);
   const lienzo = useRef(null);
   const drag = useRef(null);
+
+  // Tarifa de envases (para llevar / domicilio)
+  const [tarifa, setTarifa] = useState("");
+  const [tarifaGuardada, setTarifaGuardada] = useState(null); // null = sin configurar
+  const [tarifaMsg, setTarifaMsg] = useState(null);
+  const [resaltar, setResaltar] = useState(false);
+  const cardEnvase = useRef(null);
+
+  async function cargarTarifa() {
+    const r = await api.get("/franquicias/franquicias/mia/");
+    if (r.ok) {
+      const d = await r.json();
+      setTarifaGuardada(d.tarifa_envase == null ? null : Number(d.tarifa_envase));
+      setTarifa(d.tarifa_envase == null ? "" : String(Number(d.tarifa_envase).toFixed(2)));
+    }
+  }
+  useEffect(() => { cargarTarifa(); }, []);
+
+  // Si el POS nos manda aquí para configurar los envases: bajar a esa tarjeta y resaltarla un momento.
+  useEffect(() => {
+    if (foco !== "envase") return;
+    const t = setTimeout(() => {
+      cardEnvase.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+      cardEnvase.current?.querySelector("input")?.focus({ preventScroll: true });
+      setResaltar(true);
+      setTimeout(() => setResaltar(false), 3500);
+    }, 150);
+    return () => clearTimeout(t);
+  }, [foco]);
+
+  async function guardarTarifa() {
+    setTarifaMsg(null);
+    const valor = tarifa.trim();
+    if (valor !== "" && (isNaN(Number(valor)) || Number(valor) < 0)) { setTarifaMsg({ err: "Escribe un monto válido (0 o más)." }); return; }
+    const res = await api.patch("/franquicias/franquicias/configurar/", { tarifa_envase: valor === "" ? null : valor });
+    if (res.ok) { await cargarTarifa(); setTarifaMsg({ ok: valor === "" ? "Tarifa quitada: no se podrá vender para llevar ni domicilio." : "Tarifa guardada." }); }
+    else { const d = await res.json().catch(() => ({})); setTarifaMsg({ err: d.detail || "No se pudo guardar." }); }
+  }
 
   async function cargar() {
     const r = await api.get("/franquicias/mesas/");
@@ -73,6 +111,24 @@ export default function Config() {
 
   return (
     <div className="space-y-4">
+      <div ref={cardEnvase} id="tarifa-envase" className={`rounded-xl transition ${resaltar ? "ring-4 ring-brand/40" : ""}`}>
+        <Card className="p-6">
+          <h3 className="flex items-center gap-2 text-base font-semibold"><PackageOpen size={18} className="text-brand" /> Tarifa de envases</h3>
+          <p className="mb-4 text-sm text-ink/50">Se suma una sola vez a cada orden <b>para llevar</b> o a <b>domicilio</b>. Pon 0 si no cobras envases.</p>
+          {tarifaGuardada == null && (
+            <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700">Aún no está configurada: mientras tanto el POS no deja vender para llevar ni a domicilio.</p>
+          )}
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="w-48">
+              <Field label="Monto por orden ($)"><Input type="number" min="0" step="0.01" value={tarifa} onChange={(e) => setTarifa(e.target.value)} placeholder="Ej. 0.50" /></Field>
+            </div>
+            <Button onClick={guardarTarifa}><Check size={16} /> Guardar tarifa</Button>
+          </div>
+          {tarifaMsg?.ok && <p className="mt-3 text-sm font-medium text-green-600">✓ {tarifaMsg.ok}</p>}
+          {tarifaMsg?.err && <p className="mt-3 text-sm font-medium text-red-500">{tarifaMsg.err}</p>}
+        </Card>
+      </div>
+
       <Card className="p-6">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>

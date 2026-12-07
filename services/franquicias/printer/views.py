@@ -855,6 +855,9 @@ def _generate_pos_ticket(printer, order_data, franquicia=None):
     discount = order_data.get('discount', 0)
     total = order_data.get('total', 0)
     lines.append(f"{'Subtotal:':<30} ${subtotal:>10.2f}")
+    envase = float(order_data.get('envase', 0) or 0)
+    if envase > 0:
+        lines.append(f"{'Envases:':<30} ${envase:>10.2f}")
     if discount > 0:
         lines.append(f"{'Descuento:':<30} -${discount:>9.2f}")
     lines.append("=" * chars)

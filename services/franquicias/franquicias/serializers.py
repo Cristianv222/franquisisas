@@ -11,6 +11,7 @@ from .models import (
     Menu,
     Mesa,
     Receta,
+    RegistroAuditoria,
     Solicitud,
     SolicitudInsumo,
     Sucursal,
@@ -41,7 +42,7 @@ class FranquiciaSerializer(serializers.ModelSerializer):
         model = Franquicia
         fields = [
             "id", "nombre", "propietario", "identificacion", "telefono", "email",
-            "direccion", "ciudad", "logo", "estado", "num_mesas", *_AUDIT,
+            "direccion", "ciudad", "logo", "estado", "num_mesas", "tarifa_envase", *_AUDIT,
         ]
         read_only_fields = _AUDIT
 
@@ -177,6 +178,8 @@ class VentaSerializer(serializers.ModelSerializer):
             "cliente_nombre", "cliente_cedula", "tipo_entrega", "mesa",
             "fecha_venta", "metodo_pago", "monto_total", "monto_recibido",
             "vuelto", "detalles", "creado_en",
+            "costo_envase", "vendedor_nombre",
+            "anulada", "anulada_en", "anulada_por_nombre", "motivo_anulacion",
         ]
 
     def get_cliente_nombre(self, obj):
@@ -224,4 +227,13 @@ class SolicitudInsumoSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = [
             "franquicia_id", "estado", "respuesta_admin", "creado_en",
+        ]
+
+
+class AuditoriaSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = RegistroAuditoria
+        fields = [
+            "id", "franquicia_id", "accion", "entidad", "entidad_id",
+            "usuario_id", "usuario_nombre", "detalle", "creado_en",
         ]

@@ -34,6 +34,9 @@ const NAV = [
 
 export default function Layout() {
   const [active, setActive] = useState("vender");
+  // Permite que una pantalla mande a otra y le indique dónde enfocarse (p. ej. POS → Configuración › envases).
+  const [foco, setFoco] = useState(null);
+  const irA = (pantalla, enfocar = null) => { setFoco(enfocar); setActive(pantalla); };
   const [collapsed, setCollapsed] = useState(false);
   const [confirmSalir, setConfirmSalir] = useState(false);
   const [franq, setFranq] = useState(null);
@@ -87,7 +90,7 @@ export default function Layout() {
           {nav.map(([k, label, Icon]) => (
             <button
               key={k}
-              onClick={() => setActive(k)}
+              onClick={() => irA(k)}
               title={label}
               className={`flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm transition ${
                 active === k ? "bg-brand text-white shadow-md shadow-brand/30" : "text-white/60 hover:bg-white/10 hover:text-white"
@@ -126,7 +129,7 @@ export default function Layout() {
             </div>
           </div>
         </header>
-        <div className={esPOS ? "p-4 lg:min-h-0 lg:flex-1 lg:p-5" : "p-8"}><Current /></div>
+        <div className={esPOS ? "p-4 lg:min-h-0 lg:flex-1 lg:p-5" : "p-8"}><Current irA={irA} foco={foco} /></div>
       </main>
 
       <Notificaciones />

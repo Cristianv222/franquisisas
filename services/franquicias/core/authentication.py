@@ -22,6 +22,7 @@ class UsuarioJWT:
 
     def __init__(self, claims):
         self.id = claims.get("sub")
+        self.username = claims.get("username", "")
         self.role = claims.get("role")
         self.sub_rol = claims.get("sub_rol")
         self.franquicia_id = claims.get("franquicia_id")
