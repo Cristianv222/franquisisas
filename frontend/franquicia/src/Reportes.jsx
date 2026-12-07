@@ -149,6 +149,9 @@ export default function Reportes() {
             <Kpi icon={Receipt} label="Órdenes" value={t.ordenes} />
             <Kpi icon={TrendingUp} label="Ticket promedio" value={$(t.ticket_promedio)} />
             <Kpi icon={ShoppingBasket} label="Productos vendidos" value={t.productos_vendidos} />
+            {datos.por_cobrar?.cantidad > 0 && (
+              <Kpi icon={Receipt} label="Por cobrar" value={$(datos.por_cobrar.monto)} hint={`${datos.por_cobrar.cantidad} cuenta(s) abierta(s): aún no cuentan en las ventas`} />
+            )}
           </div>
 
           {sinVentas && <Card className="p-8 text-center text-sm text-ink/50">No hay ventas en este período.</Card>}

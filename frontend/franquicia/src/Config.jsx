@@ -14,7 +14,7 @@ export default function Config({ foco }) {
   const lienzo = useRef(null);
   const drag = useRef(null);
 
-  // Tarifa de envases (para llevar / domicilio)
+  // Tarifa de envases (para llevar)
   const [tarifa, setTarifa] = useState("");
   const [tarifaGuardada, setTarifaGuardada] = useState(null); // null = sin configurar
   const [tarifaMsg, setTarifaMsg] = useState(null);
@@ -48,7 +48,7 @@ export default function Config({ foco }) {
     const valor = tarifa.trim();
     if (valor !== "" && (isNaN(Number(valor)) || Number(valor) < 0)) { setTarifaMsg({ err: "Escribe un monto válido (0 o más)." }); return; }
     const res = await api.patch("/franquicias/franquicias/configurar/", { tarifa_envase: valor === "" ? null : valor });
-    if (res.ok) { await cargarTarifa(); setTarifaMsg({ ok: valor === "" ? "Tarifa quitada: no se podrá vender para llevar ni domicilio." : "Tarifa guardada." }); }
+    if (res.ok) { await cargarTarifa(); setTarifaMsg({ ok: valor === "" ? "Tarifa quitada: no se podrá vender para llevar." : "Tarifa guardada." }); }
     else { const d = await res.json().catch(() => ({})); setTarifaMsg({ err: d.detail || "No se pudo guardar." }); }
   }
 
@@ -114,9 +114,9 @@ export default function Config({ foco }) {
       <div ref={cardEnvase} id="tarifa-envase" className={`rounded-xl transition ${resaltar ? "ring-4 ring-brand/40" : ""}`}>
         <Card className="p-6">
           <h3 className="flex items-center gap-2 text-base font-semibold"><PackageOpen size={18} className="text-brand" /> Tarifa de envases</h3>
-          <p className="mb-4 text-sm text-ink/50">Se suma una sola vez a cada orden <b>para llevar</b> o a <b>domicilio</b>. Pon 0 si no cobras envases.</p>
+          <p className="mb-4 text-sm text-ink/50">Se suma una sola vez a cada orden <b>para llevar</b>. Pon 0 si no cobras envases.</p>
           {tarifaGuardada == null && (
-            <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700">Aún no está configurada: mientras tanto el POS no deja vender para llevar ni a domicilio.</p>
+            <p className="mb-3 rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-700">Aún no está configurada: mientras tanto el POS no deja vender para llevar.</p>
           )}
           <div className="flex flex-wrap items-end gap-3">
             <div className="w-48">

@@ -306,6 +306,12 @@ class Venta(ModeloBase):
         TRANSFERENCIA = "TRANSFERENCIA", "Transferencia"
         DEUNA = "DEUNA", "De una (QR)"
         TARJETA = "TARJETA", "Tarjeta"
+        MIXTO = "MIXTO", "Pago dividido"  # varios pagos: el detalle está en Pago
+        PENDIENTE = "PENDIENTE", "Pendiente"  # cuenta abierta sin cobrar
+
+    class Estado(models.TextChoices):
+        ABIERTA = "ABIERTA", "Abierta"  # tiene productos por cobrar
+        PAGADA = "PAGADA", "Pagada"
 
     class TipoEntrega(models.TextChoices):
         MESA = "MESA", "En mesa"
@@ -334,6 +340,7 @@ class Venta(ModeloBase):
         max_length=10, choices=TipoEntrega.choices, default=TipoEntrega.MESA
     )
     mesa = models.PositiveIntegerField(null=True, blank=True)  # nº de mesa (si aplica)
+    estado = models.CharField(max_length=10, choices=Estado.choices, default=Estado.PAGADA)
     fecha_venta = models.DateField()
     metodo_pago = models.CharField(max_length=20, choices=MetodoPago.choices)
     monto_total = models.DecimalField(max_digits=12, decimal_places=2)
@@ -370,6 +377,59 @@ class Venta(ModeloBase):
         ]
 
 
+class Cobro(ModeloBase):
+    """Un cobro de una orden: lo que paga una persona (o todo) por ciertos productos.
+    Una orden tiene uno o varios cobros; cada cobro genera su propio ticket. Se anula
+    el cobro (no se borra) y sus productos vuelven a quedar pendientes."""
+
+    venta = models.ForeignKey(
+        Venta, on_delete=models.CASCADE, db_column="venta_id", related_name="cobros"
+    )
+    numero = models.PositiveIntegerField()  # 1, 2, 3… dentro de la orden
+    fecha = models.DateField()
+    subtotal = models.DecimalField(max_digits=12, decimal_places=2)  # productos
+    envase = models.DecimalField(max_digits=8, decimal_places=2, default=0)
+    total = models.DecimalField(max_digits=12, decimal_places=2)
+    cobrado_por_id = models.CharField(max_length=64, blank=True, default="")
+    cobrado_por_nombre = models.CharField(max_length=150, blank=True, default="")
+    anulado = models.BooleanField(default=False)
+    anulado_en = models.DateTimeField(null=True, blank=True)
+    anulado_por_nombre = models.CharField(max_length=150, blank=True, default="")
+    motivo_anulacion = models.CharField(max_length=255, blank=True, default="")
+
+    class Meta:
+        db_table = "cobro"
+        ordering = ["numero"]
+        constraints = [
+            models.UniqueConstraint(fields=["venta", "numero"], name="uq_cobro_venta_numero"),
+        ]
+
+
+class Pago(ModeloBase):
+    """Un pago de una orden. Una orden puede tener varios (cuenta dividida / pago mixto);
+    la suma de sus montos es siempre igual al total de la orden."""
+
+    venta = models.ForeignKey(
+        Venta, on_delete=models.CASCADE, db_column="venta_id", related_name="pagos"
+    )
+    metodo = models.CharField(
+        max_length=20, choices=[c for c in Venta.MetodoPago.choices if c[0] not in ("MIXTO", "PENDIENTE")]
+    )
+    monto = models.DecimalField(max_digits=12, decimal_places=2)  # lo que cubre de la cuenta
+    recibido = models.DecimalField(
+        max_digits=12, decimal_places=2, null=True, blank=True
+    )  # solo efectivo: lo que entregó el cliente (para el vuelto)
+    referencia = models.CharField(max_length=100, blank=True, default="")  # quién pagó / nota
+    cobro = models.ForeignKey(
+        Cobro, on_delete=models.CASCADE, db_column="cobro_id", related_name="pagos",
+        null=True, blank=True,
+    )  # nulo en ventas anteriores a los cobros parciales
+
+    class Meta:
+        db_table = "pago"
+        ordering = ["id"]
+
+
 class DetalleVenta(ModeloBase):
     venta = models.ForeignKey(
         Venta,
@@ -395,6 +455,25 @@ class DetalleVenta(ModeloBase):
                 name="ck_detalle_venta_cantidad_positiva",
             ),
         ]
+
+
+class CobroItem(ModeloBase):
+    """Productos que cubre un cobro. Guarda su propia copia (producto y precio) para que
+    el cobro conserve su historia aunque el producto se quite después de la orden."""
+
+    cobro = models.ForeignKey(
+        Cobro, on_delete=models.CASCADE, db_column="cobro_id", related_name="items"
+    )
+    detalle = models.ForeignKey(
+        DetalleVenta, on_delete=models.SET_NULL, null=True, blank=True,
+        db_column="detalle_id", related_name="cobro_items",
+    )
+    item = models.ForeignKey(Item, on_delete=models.PROTECT, db_column="item_id", related_name="+")
+    cantidad = models.PositiveIntegerField()
+    precio_unitario = models.DecimalField(max_digits=10, decimal_places=2)
+
+    class Meta:
+        db_table = "cobro_item"
 
 
 class MovimientoInventario(ModeloBase):

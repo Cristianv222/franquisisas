@@ -12,6 +12,7 @@ const METODO = {
   TRANSFERENCIA: "Transferencia",
   DEUNA: "De una (QR)",
   TARJETA: "Tarjeta",
+  MIXTO: "Pago dividido",
 };
 const POR_PAGINA = 18;
 
@@ -53,6 +54,9 @@ export default function Ordenes() {
 
   // Anulación
   const [anulando, setAnulando] = useState(false);
+  // Anular un solo cobro (la parte que pagó una persona)
+  const [cobroAnular, setCobroAnular] = useState(null);
+  const [quitarProd, setQuitarProd] = useState(false);
   const [motivo, setMotivo] = useState("");
   const [errAnular, setErrAnular] = useState("");
   const [enviando, setEnviando] = useState(false);
@@ -72,7 +76,8 @@ export default function Ordenes() {
   async function cargar() {
     const id = ++reqId.current;
     setCargando(true); setError("");
-    const p = new URLSearchParams({ page: pagina, page_size: POR_PAGINA, estado: f.estado });
+    const p = new URLSearchParams({ page: pagina, page_size: POR_PAGINA, estado: f.estado === "abiertas" ? "activas" : f.estado });
+    if (f.estado === "abiertas") p.set("cuenta", "abierta");
     if (f.desde) p.set("desde", f.desde);
     if (f.hasta) p.set("hasta", f.hasta);
     if (buscar.trim()) p.set("q", buscar.trim());
@@ -110,6 +115,19 @@ export default function Ordenes() {
       return;
     }
     setAnulando(false); setMotivo(""); setSel(null);
+    cargar();
+  }
+
+  async function anularCobro() {
+    setEnviando(true); setErrAnular("");
+    const r = await api.post(`/franquicias/ventas/${sel.id}/anular_cobro/`, {
+      numero: cobroAnular.numero, motivo, quitar_productos: quitarProd,
+    });
+    setEnviando(false);
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { setErrAnular(d.motivo || d.detail || "No se pudo anular el cobro."); return; }
+    setCobroAnular(null); setMotivo(""); setQuitarProd(false);
+    setSel(d);          // la orden ya reabierta
     cargar();
   }
 
@@ -153,7 +171,7 @@ export default function Ordenes() {
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="inline-flex rounded-lg bg-sand/50 p-1 text-xs">
-                {[["activas", "Vigentes"], ["anuladas", "Anuladas"], ["todas", "Todas"]].map(([k, l]) => (
+                {[["activas", "Vigentes"], ["abiertas", "Abiertas"], ["anuladas", "Anuladas"], ["todas", "Todas"]].map(([k, l]) => (
                   <button key={k} onClick={() => cambiar({ estado: k })} className={`rounded-md px-3 py-1 font-medium ${f.estado === k ? "bg-white shadow-sm" : "text-ink/60"}`}>{l}</button>
                 ))}
               </div>
@@ -194,7 +212,9 @@ export default function Ordenes() {
                     </div>
                     <div className="mt-1.5 flex items-center justify-between">
                       <span className="inline-flex items-center gap-1 text-xs text-ink/50"><User size={12} /> {v.cliente_nombre}</span>
-                      {v.anulada ? <Pill tone="bad">Anulada</Pill> : <Pill tone="neutral">{METODO[v.metodo_pago] || v.metodo_pago}</Pill>}
+                      {v.anulada ? <Pill tone="bad">Anulada</Pill>
+                        : v.estado === "ABIERTA" ? <Pill tone="warn">Abierta · pendiente ${Number(v.pendiente).toFixed(2)}</Pill>
+                        : <Pill tone="neutral">{METODO[v.metodo_pago] || v.metodo_pago}</Pill>}
                     </div>
                   </button>
                 );
@@ -239,7 +259,7 @@ export default function Ordenes() {
       )}
 
       {/* Detalle */}
-      <Modal open={!!sel && !anulando} onClose={() => setSel(null)} title={sel ? `Orden #${sel.numero_orden ?? sel.id}` : ""} size="md"
+      <Modal open={!!sel && !anulando && !cobroAnular} onClose={() => setSel(null)} title={sel ? `Orden #${sel.numero_orden ?? sel.id}` : ""} size="md"
         footer={sel && admin && !sel.anulada ? <Button variant="danger" onClick={() => { setMotivo(""); setErrAnular(""); setAnulando(true); }}><Ban size={15} /> Anular orden</Button> : null}>
         {sel && (
           <div className="space-y-4">
@@ -252,7 +272,9 @@ export default function Ordenes() {
             )}
             <div className="grid grid-cols-2 gap-3 text-sm">
               <div><div className="text-xs text-ink/40">Entrega</div><div className="font-medium">{entregaLabel(sel).txt}</div></div>
-              <div><div className="text-xs text-ink/40">Pago</div><div className="font-medium">{METODO[sel.metodo_pago] || sel.metodo_pago}</div></div>
+              <div><div className="text-xs text-ink/40">Pago</div><div className="font-medium">
+                {sel.estado === "ABIERTA" ? "Cuenta abierta" : (METODO[sel.metodo_pago] || sel.metodo_pago)}
+              </div></div>
               <div><div className="text-xs text-ink/40">Cliente</div><div className="font-medium">{sel.cliente_nombre}{sel.cliente_cedula ? ` · ${sel.cliente_cedula}` : ""}</div></div>
               <div><div className="text-xs text-ink/40">Fecha</div><div className="font-medium">{hora(sel.creado_en)}</div></div>
               <div><div className="text-xs text-ink/40">Atendió</div><div className="font-medium">{sel.vendedor_nombre || "—"}</div></div>
@@ -272,6 +294,29 @@ export default function Ordenes() {
               )}
             </div>
 
+            {/* Cobros: cada persona que pagó una parte */}
+            {sel.cobros?.length > 0 && (
+              <div className="space-y-2">
+                <div className="text-xs font-medium text-ink/60">Cobros ({sel.cobros.filter((c) => !c.anulado).length}){sel.estado === "ABIERTA" && !sel.anulada && <span className="ml-2 font-semibold text-amber-600">Pendiente ${Number(sel.pendiente).toFixed(2)}</span>}</div>
+                {sel.cobros.map((c) => (
+                  <div key={c.id} className={`rounded-xl border px-3 py-2 text-sm ${c.anulado ? "border-red-200 bg-red-50/40" : "border-sand"}`}>
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold">Pago {c.numero} {c.anulado && <Pill tone="bad">Anulado</Pill>}</span>
+                      <span className={`font-bold ${c.anulado ? "text-ink/40 line-through" : "text-brand"}`}>${Number(c.total).toFixed(2)}</span>
+                    </div>
+                    <div className="mt-0.5 text-xs text-ink/60">{c.items.map((i) => `${i.cantidad}× ${i.nombre}`).join(" · ")}{Number(c.envase) > 0 ? " · envases" : ""}</div>
+                    <div className="mt-0.5 flex flex-wrap items-center justify-between gap-2 text-xs text-ink/50">
+                      <span>{c.pagos.map((pg) => `${METODO[pg.metodo] || pg.metodo} $${Number(pg.monto).toFixed(2)}`).join(" + ")} · cobró {c.cobrado_por_nombre || "—"}</span>
+                      {admin && !c.anulado && !sel.anulada && (
+                        <button onClick={() => { setMotivo(""); setErrAnular(""); setQuitarProd(false); setCobroAnular(c); }} className="font-medium text-red-600 hover:underline">Anular este pago</button>
+                      )}
+                    </div>
+                    {c.anulado && <div className="mt-1 text-xs text-red-600">Anulado por {c.anulado_por_nombre || "—"}: {c.motivo_anulacion}</div>}
+                  </div>
+                ))}
+              </div>
+            )}
+
             <div className="space-y-1 text-sm">
               <div className="flex items-center justify-between text-base font-bold"><span>Total</span><span className={sel.anulada ? "text-ink/40 line-through" : "text-brand"}>${sel.monto_total}</span></div>
               {sel.monto_recibido != null && (
@@ -281,6 +326,29 @@ export default function Ordenes() {
                 </>
               )}
             </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* Anular un solo cobro */}
+      <Modal open={!!cobroAnular} onClose={() => setCobroAnular(null)} size="md" title="Anular un pago de la orden"
+        footer={<><Button variant="ghost" onClick={() => setCobroAnular(null)}>Cancelar</Button>
+          <Button variant="danger" onClick={anularCobro} disabled={enviando || motivo.trim().length < 3}>Sí, anular este pago</Button></>}>
+        {cobroAnular && sel && (
+          <div className="space-y-3 text-sm">
+            <p>Vas a anular el <b>pago {cobroAnular.numero}</b> de la orden #{sel.numero_orden ?? sel.id} por <b className="text-brand">${Number(cobroAnular.total).toFixed(2)}</b>
+              {" "}({cobroAnular.items.map((i) => `${i.cantidad}× ${i.nombre}`).join(", ")}).</p>
+            <p className="text-ink/70">La orden <b>no se anula</b>: sigue abierta con lo demás cobrado, y el dinero de este pago deja de contar en los reportes.</p>
+            <label className="flex items-start gap-2 rounded-lg border border-sand p-3">
+              <input type="checkbox" checked={quitarProd} onChange={(e) => setQuitarProd(e.target.checked)} className="mt-0.5" />
+              <span><b>También quitar estos productos de la orden</b><br /><span className="text-ink/60">Úsalo si el cliente no los quería: se descuentan de la cuenta y el stock se repone. Si no lo marcas, quedan pendientes de cobro.</span></span>
+            </label>
+            <label className="block">
+              <span className="mb-1 block text-xs font-medium text-ink/60">Motivo (obligatorio)</span>
+              <textarea autoFocus rows={3} maxLength={255} value={motivo} onChange={(e) => setMotivo(e.target.value)} placeholder="Ej. Se cobró al cliente equivocado"
+                className="w-full rounded-lg border border-sand bg-white px-3 py-2 text-sm outline-none focus:border-brand" />
+            </label>
+            {errAnular && <p className="rounded-lg bg-red-50 px-3 py-2 text-red-600">{errAnular}</p>}
           </div>
         )}
       </Modal>

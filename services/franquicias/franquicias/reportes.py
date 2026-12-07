@@ -10,10 +10,10 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
-from django.db.models import Count, Sum
+from django.db.models import Count, Q, Sum
 from django.db.models.functions import ExtractHour
 
-from .models import DetalleVenta, Franquicia, MovimientoInventario, Venta
+from .models import Cobro, DetalleVenta, Franquicia, MovimientoInventario, Pago, Venta
 
 METODO = {
     "EFECTIVO": "Efectivo",
@@ -39,19 +39,40 @@ def resumen(franquicia_id, desde, hasta):
     todas = Venta.objects.filter(fecha_venta__range=(desde, hasta))
     if franquicia_id:
         todas = todas.filter(franquicia_id=franquicia_id)
-    activas = todas.filter(anulada=False)
+    # Solo cuentan las órdenes ya pagadas por completo; las cuentas abiertas se informan aparte.
+    activas = todas.filter(anulada=False, estado="PAGADA")
+    abiertas = todas.filter(anulada=False, estado="ABIERTA")
     anuladas = todas.filter(anulada=True)
 
     tot = activas.aggregate(cantidad=Count("id"), monto=Sum("monto_total"), envases=Sum("costo_envase"))
     cantidad = tot["cantidad"] or 0
     monto = Decimal(tot["monto"] or 0)
 
-    por_metodo = [
-        {"clave": r["metodo_pago"], "nombre": METODO.get(r["metodo_pago"], r["metodo_pago"]),
-         "cantidad": r["cantidad"], "monto": _m(r["monto"])}
-        for r in activas.values("metodo_pago").annotate(cantidad=Count("id"), monto=Sum("monto_total"))
-        .order_by("-monto")
-    ]
+    # Por método: según los pagos de cada cobro vigente; las ventas anteriores a los cobros
+    # (sin pagos registrados) se cuentan por su método único.
+    acum = {}
+    con_pagos = Pago.objects.filter(venta__in=activas).filter(
+        Q(cobro__isnull=True) | Q(cobro__anulado=False)
+    )
+    for r in con_pagos.values("metodo").annotate(cantidad=Count("id"), monto=Sum("monto")):
+        acum[r["metodo"]] = [r["cantidad"], Decimal(r["monto"] or 0)]
+    for r in activas.filter(pagos__isnull=True).exclude(metodo_pago__in=["MIXTO", "PENDIENTE"]).values(
+        "metodo_pago"
+    ).annotate(cantidad=Count("id"), monto=Sum("monto_total")):
+        a = acum.setdefault(r["metodo_pago"], [0, Decimal("0")])
+        a[0] += r["cantidad"]; a[1] += Decimal(r["monto"] or 0)
+    por_metodo = sorted(
+        [{"clave": k, "nombre": METODO.get(k, k), "cantidad": c, "monto": _m(m)}
+         for k, (c, m) in acum.items()],
+        key=lambda x: -x["monto"],
+    )
+    pagos_divididos = activas.filter(metodo_pago="MIXTO").count()
+    ab = abiertas.aggregate(cantidad=Count("id"), monto=Sum("monto_total"))
+    cobrado_abiertas = Cobro.objects.filter(venta__in=abiertas, anulado=False).aggregate(t=Sum("total"))["t"] or 0
+    por_cobrar = {
+        "cantidad": ab["cantidad"] or 0,
+        "monto": _m(Decimal(ab["monto"] or 0) - Decimal(cobrado_abiertas)),
+    }
     por_entrega = [
         {"clave": r["tipo_entrega"], "nombre": ENTREGA.get(r["tipo_entrega"], r["tipo_entrega"]),
          "cantidad": r["cantidad"], "monto": _m(r["monto"])}
@@ -104,7 +125,7 @@ def resumen(franquicia_id, desde, hasta):
         {"nombre": r["materia_prima__nombre"], "unidad": (r["materia_prima__unidad"] or "").lower(),
          "cantidad": float(r["total"] or 0)}
         for r in MovimientoInventario.objects.filter(
-            tipo=MovimientoInventario.Tipo.SALIDA, venta__in=activas)
+            tipo=MovimientoInventario.Tipo.SALIDA, venta__in=todas.filter(anulada=False))
         .values("materia_prima__nombre", "materia_prima__unidad")
         .annotate(total=Sum("cantidad")).order_by("-total")[:40]
     ]
@@ -120,6 +141,8 @@ def resumen(franquicia_id, desde, hasta):
             "productos_vendidos": productos_vendidos,
         },
         "por_metodo_pago": por_metodo,
+        "cuentas_divididas": pagos_divididos,
+        "por_cobrar": por_cobrar,
         "por_tipo_entrega": por_entrega,
         "por_dia": por_dia,
         "por_hora": por_hora,

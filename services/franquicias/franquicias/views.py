@@ -39,7 +39,11 @@ from .models import (
     Venta,
 )
 from .serializers import (
+    AgregarItemsSerializer,
+    AnularCobroSerializer,
     AuditoriaSerializer,
+    CobrarSerializer,
+    CobroSerializer,
     ClienteSerializer,
     CrearVentaSerializer,
     FranquiciaMenuSerializer,
@@ -382,7 +386,9 @@ class VentaViewSet(
         u = self.request.user
         qs = (
             Venta.objects.select_related("cliente")
-            .prefetch_related("detalles__item")
+            .prefetch_related(
+                "detalles__item", "pagos__cobro", "cobros__items__item", "cobros__pagos"
+            )
             .order_by("-creado_en")
         )
         if getattr(u, "role", None) == "FRANQUICIA":
@@ -399,6 +405,11 @@ class VentaViewSet(
         elif estado == "anuladas":
             qs = qs.filter(anulada=True)
 
+        if p.get("cuenta") == "abierta":      # cuentas con productos por cobrar
+            qs = qs.filter(estado="ABIERTA", anulada=False)
+        elif p.get("cuenta") == "pagada":
+            qs = qs.filter(estado="PAGADA")
+
         desde = parse_date(p.get("desde", "") or "")
         hasta = parse_date(p.get("hasta", "") or "")
         if desde:
@@ -407,7 +418,7 @@ class VentaViewSet(
             qs = qs.filter(fecha_venta__lte=hasta)
 
         if p.get("metodo_pago"):
-            qs = qs.filter(metodo_pago=p["metodo_pago"])
+            qs = qs.filter(Q(metodo_pago=p["metodo_pago"]) | Q(pagos__metodo=p["metodo_pago"])).distinct()
         if p.get("tipo_entrega"):
             qs = qs.filter(tipo_entrega=p["tipo_entrega"])
         if p.get("vendedor"):
@@ -461,7 +472,8 @@ class VentaViewSet(
             franquicia_id=franquicia_id,
             sucursal_id=datos.get("sucursal"),
             fecha_venta=datos["fecha_venta"],
-            metodo_pago=datos["metodo_pago"],
+            metodo_pago=datos.get("metodo_pago"),
+            pagos=datos.get("pagos"),
             lineas=datos["detalles"],
             cliente_id=datos.get("cliente"),
             mesa=datos.get("mesa"),
@@ -469,14 +481,85 @@ class VentaViewSet(
             monto_recibido=datos.get("monto_recibido"),
             vendedor_id=getattr(u, "id", "") or "",
             vendedor_nombre=getattr(u, "username", "") or "",
+            abierta=datos.get("abierta", False),
         )
         # La venta ya está guardada. Imprimir (comanda + ticket) es aparte: si falla,
         # no afecta la venta; el POS recibe el resultado para avisar al cajero.
         from printer.ventas import imprimir_venta
 
         respuesta = VentaSerializer(venta).data
-        respuesta["impresion"] = imprimir_venta(venta)
+        if venta.estado == Venta.Estado.ABIERTA:
+            # Cuenta abierta: la cocina recibe el pedido; el ticket sale al cobrar.
+            respuesta["impresion"] = imprimir_venta(venta, con_ticket=False)
+        else:
+            respuesta["impresion"] = imprimir_venta(venta, cobro=venta.cobros.first())
         return Response(respuesta, status=status.HTTP_201_CREATED)
+
+    def _franquicia_scope(self, request):
+        u = request.user
+        return u.franquicia_id if getattr(u, "role", None) == "FRANQUICIA" else None
+
+    @action(detail=True, methods=["post"])
+    def pagar(self, request, pk=None):
+        """Cobra una parte (o todo lo pendiente) de una cuenta abierta; imprime SU ticket."""
+        entrada = CobrarSerializer(data=request.data)
+        entrada.is_valid(raise_exception=True)
+        d = entrada.validated_data
+        u = request.user
+        venta, cobro = services.cobrar_venta(
+            venta_id=pk,
+            fecha=d["fecha"],
+            items=d.get("items"),
+            metodo_pago=d.get("metodo_pago"),
+            monto_recibido=d.get("monto_recibido"),
+            pagos=d.get("pagos"),
+            usuario_id=getattr(u, "id", ""),
+            usuario_nombre=getattr(u, "username", ""),
+            franquicia_id=self._franquicia_scope(request),
+        )
+        from printer.ventas import imprimir_venta
+
+        venta = self.get_queryset().get(pk=venta.pk)  # con los prefetch para serializar
+        respuesta = VentaSerializer(venta).data
+        respuesta["cobro"] = CobroSerializer(venta.cobros.get(pk=cobro.pk)).data
+        respuesta["impresion"] = imprimir_venta(venta, cobro=cobro, con_comanda=False)
+        return Response(respuesta)
+
+    @action(detail=True, methods=["post"])
+    def agregar(self, request, pk=None):
+        """Agrega productos a una cuenta abierta; la cocina recibe solo lo nuevo."""
+        entrada = AgregarItemsSerializer(data=request.data)
+        entrada.is_valid(raise_exception=True)
+        venta, nuevos = services.agregar_items(
+            venta_id=pk,
+            lineas=entrada.validated_data["detalles"],
+            franquicia_id=self._franquicia_scope(request),
+        )
+        from printer.ventas import imprimir_venta
+
+        venta = self.get_queryset().get(pk=venta.pk)
+        respuesta = VentaSerializer(venta).data
+        respuesta["impresion"] = imprimir_venta(venta, con_ticket=False, lineas_comanda=nuevos)
+        return Response(respuesta)
+
+    @action(detail=True, methods=["post"], permission_classes=[EsAdminFranquicia | EsAdmin])
+    def anular_cobro(self, request, pk=None):
+        """Anula UN cobro (la parte que pagó una persona). La orden se reabre."""
+        entrada = AnularCobroSerializer(data=request.data)
+        entrada.is_valid(raise_exception=True)
+        d = entrada.validated_data
+        u = request.user
+        venta, _ = services.anular_cobro(
+            venta_id=pk,
+            numero=d["numero"],
+            motivo=d.get("motivo", ""),
+            usuario_id=getattr(u, "id", ""),
+            usuario_nombre=getattr(u, "username", ""),
+            quitar_productos=d.get("quitar_productos", False),
+            franquicia_id=self._franquicia_scope(request),
+        )
+        venta = self.get_queryset().get(pk=venta.pk)
+        return Response(VentaSerializer(venta).data)
 
     @action(detail=True, methods=["post"], permission_classes=[EsAdminFranquicia | EsAdmin])
     def anular(self, request, pk=None):
@@ -615,7 +698,7 @@ class _BaseReporteView(APIView):
 
 class ReporteVentasView(_BaseReporteView):
     def get(self, request):
-        qs = Venta.objects.filter(anulada=False)
+        qs = Venta.objects.filter(anulada=False, estado="PAGADA")
         fid = self._franquicia_id(request)
         if fid:
             qs = qs.filter(franquicia_id=fid)
@@ -699,7 +782,7 @@ class ReportePorFranquiciaView(APIView):
     def get(self, request):
         agg = {
             d["franquicia_id"]: d
-            for d in Venta.objects.filter(anulada=False).values("franquicia_id").annotate(
+            for d in Venta.objects.filter(anulada=False, estado="PAGADA").values("franquicia_id").annotate(
                 cantidad=Count("id"), monto=Sum("monto_total")
             )
         }

@@ -336,3 +336,221 @@ class ReportesTests(_Base):
         pdf = b"".join(r.streaming_content) if r.streaming else r.content
         self.assertTrue(pdf.startswith(b"%PDF-"))
         self.assertGreater(len(pdf), 1500)
+
+
+class CuentaDivididaTests(_Base):
+    """Pagos mixtos / cuenta dividida: varios pagos que suman exactamente el total."""
+
+    def _dividida(self, pagos, cantidad=2):  # total = 7.00
+        return self.cajero.post("/ventas/", {
+            "fecha_venta": "2026-12-05",
+            "detalles": [{"item": self.item.id, "cantidad": cantidad}],
+            "pagos": pagos,
+        }, format="json")
+
+    def test_pago_dividido_en_dos_metodos(self):
+        r = self._dividida([{"metodo": "EFECTIVO", "monto": "4.00", "recibido": "5.00"},
+                            {"metodo": "TARJETA", "monto": "3.00"}])
+        self.assertEqual(r.status_code, 201, r.content)
+        d = r.json()
+        self.assertEqual(d["metodo_pago"], "MIXTO")
+        self.assertEqual(len(d["pagos"]), 2)
+        self.assertEqual(Decimal(d["vuelto"]), Decimal("1.00"))
+        self.assertEqual(Venta.objects.get().pagos.count(), 2)
+
+    def test_la_suma_debe_coincidir_con_el_total(self):
+        r = self._dividida([{"metodo": "EFECTIVO", "monto": "4.00"},
+                            {"metodo": "TARJETA", "monto": "2.00"}])
+        self.assertEqual(r.status_code, 400)
+        self.assertIn("pagos", r.json())
+        self.assertEqual(Venta.objects.count(), 0)
+
+    def test_un_pago_no_puede_ser_cero_ni_mixto(self):
+        self.assertEqual(self._dividida([{"metodo": "EFECTIVO", "monto": "0"},
+                                         {"metodo": "TARJETA", "monto": "7.00"}]).status_code, 400)
+        self.assertEqual(self._dividida([{"metodo": "MIXTO", "monto": "7.00"}]).status_code, 400)
+
+    def test_efectivo_recibido_menor_a_su_parte(self):
+        r = self._dividida([{"metodo": "EFECTIVO", "monto": "4.00", "recibido": "3.00"},
+                            {"metodo": "TARJETA", "monto": "3.00"}])
+        self.assertEqual(r.status_code, 400)
+
+    def test_venta_normal_crea_un_pago(self):
+        r = _venta(self.cajero, self.item, monto_recibido="10.00")
+        self.assertEqual(r.json()["metodo_pago"], "EFECTIVO")
+        self.assertEqual(len(r.json()["pagos"]), 1)
+        self.assertEqual(Decimal(r.json()["vuelto"]), Decimal("6.50"))
+
+    def test_reporte_reparte_la_cuenta_dividida_por_metodo(self):
+        self._dividida([{"metodo": "EFECTIVO", "monto": "4.00"}, {"metodo": "TARJETA", "monto": "3.00"}])
+        _venta(self.cajero, self.item)  # 3.50 efectivo
+        r = self.dueno.get("/reportes/resumen/?desde=2026-12-05&hasta=2026-12-05").json()
+        por = {m["clave"]: m["monto"] for m in r["por_metodo_pago"]}
+        self.assertEqual(por, {"EFECTIVO": 7.5, "TARJETA": 3.0})
+        self.assertEqual(r["cuentas_divididas"], 1)
+
+    def test_filtrar_ordenes_por_metodo_incluye_las_divididas(self):
+        self._dividida([{"metodo": "EFECTIVO", "monto": "4.00"}, {"metodo": "TARJETA", "monto": "3.00"}])
+        _venta(self.cajero, self.item)
+        r = self.dueno.get("/ventas/?page=1&metodo_pago=TARJETA").json()
+        self.assertEqual(r["count"], 1)
+
+    def test_anular_guarda_los_pagos_en_la_auditoria(self):
+        v = self._dividida([{"metodo": "EFECTIVO", "monto": "4.00"}, {"metodo": "TARJETA", "monto": "3.00"}]).json()
+        self.dueno.post(f"/ventas/{v['id']}/anular/", {"motivo": "error de prueba"}, format="json")
+        reg = RegistroAuditoria.objects.get()
+        self.assertEqual(len(reg.detalle["pagos"]), 2)
+
+
+class CuentaAbiertaTests(_Base):
+    """Una sola orden por mesa: se abre, se cobra por partes (cada una con su ticket)."""
+
+    def setUp(self):
+        super().setUp()
+        self.jugo = Item.objects.create(nombre="Jugo", precio="1.00", franquicia_id=1)
+        Franquicia.objects.filter(id=1).update(tarifa_envase="0.50")
+        r = self.cajero.post("/ventas/", {
+            "fecha_venta": "2026-12-05", "abierta": True, "mesa": 4,
+            "detalles": [{"item": self.item.id, "cantidad": 2}, {"item": self.jugo.id, "cantidad": 1}],
+        }, format="json")
+        self.assertEqual(r.status_code, 201, r.content)
+        self.v = r.json()                         # total 8.00
+        self.d_papi = next(d for d in self.v["detalles"] if d["item"] == self.item.id)["id"]
+        self.d_jugo = next(d for d in self.v["detalles"] if d["item"] == self.jugo.id)["id"]
+
+    def _pagar(self, items=None, metodo="EFECTIVO", **extra):
+        cuerpo = {"fecha": "2026-12-05", "metodo_pago": metodo, **extra}
+        if items is not None:
+            cuerpo["items"] = items
+        return self.cajero.post(f"/ventas/{self.v['id']}/pagar/", cuerpo, format="json")
+
+    def test_abrir_cuenta_no_cobra_y_queda_abierta(self):
+        self.assertEqual(self.v["estado"], "ABIERTA")
+        self.assertEqual(self.v["metodo_pago"], "PENDIENTE")
+        self.assertEqual(Decimal(self.v["pendiente"]), Decimal("8.00"))
+        self.assertEqual(Venta.objects.count(), 1)
+
+    def test_cobrar_por_productos_es_la_misma_orden(self):
+        r = self._pagar([{"detalle": self.d_papi, "cantidad": 1}], monto_recibido="5.00")
+        self.assertEqual(r.status_code, 200, r.content)
+        d = r.json()
+        self.assertEqual(d["estado"], "ABIERTA")
+        self.assertEqual(Decimal(d["cobro"]["total"]), Decimal("3.50"))
+        self.assertEqual(Decimal(d["cobro"]["vuelto"]), Decimal("1.50"))
+        self.assertEqual(Decimal(d["pendiente"]), Decimal("4.50"))
+        self.assertEqual(Venta.objects.count(), 1)           # no se crean órdenes nuevas
+        pend = {x["id"]: x["pendiente"] for x in d["detalles"]}
+        self.assertEqual(pend, {self.d_papi: 1, self.d_jugo: 1})
+
+    def test_cobrar_el_resto_cierra_la_orden(self):
+        self._pagar([{"detalle": self.d_papi, "cantidad": 1}])
+        r = self._pagar([{"detalle": self.d_papi, "cantidad": 1}, {"detalle": self.d_jugo, "cantidad": 1}],
+                        metodo="TARJETA")
+        d = r.json()
+        self.assertEqual(d["estado"], "PAGADA")
+        self.assertEqual(d["metodo_pago"], "MIXTO")
+        self.assertEqual(len(d["cobros"]), 2)
+        self.assertEqual(sum(Decimal(c["total"]) for c in d["cobros"]), Decimal("8.00"))
+        self.assertEqual(self._pagar().status_code, 400)      # ya no queda nada
+
+    def test_no_se_puede_cobrar_mas_de_lo_pendiente(self):
+        self.assertEqual(self._pagar([{"detalle": self.d_papi, "cantidad": 3}]).status_code, 400)
+        self._pagar([{"detalle": self.d_papi, "cantidad": 2}])
+        self.assertEqual(self._pagar([{"detalle": self.d_papi, "cantidad": 1}]).status_code, 400)
+
+    def test_cobrar_todo_de_una(self):
+        d = self._pagar().json()
+        self.assertEqual(d["estado"], "PAGADA")
+        self.assertEqual(d["metodo_pago"], "EFECTIVO")
+
+    def test_agregar_productos_a_la_cuenta(self):
+        r = self.cajero.post(f"/ventas/{self.v['id']}/agregar/",
+                             {"detalles": [{"item": self.jugo.id, "cantidad": 2}]}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        d = r.json()
+        self.assertEqual(Decimal(d["monto_total"]), Decimal("10.00"))
+        self.assertEqual(next(x for x in d["detalles"] if x["id"] == self.d_jugo)["cantidad"], 3)
+
+    def test_anular_un_cobro_reabre_la_orden(self):
+        self._pagar()
+        r = self.dueno.post(f"/ventas/{self.v['id']}/anular_cobro/", {"numero": 1, "motivo": "cobré mal"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        d = r.json()
+        self.assertEqual(d["estado"], "ABIERTA")
+        self.assertEqual(Decimal(d["pendiente"]), Decimal("8.00"))
+        self.assertEqual(d["metodo_pago"], "PENDIENTE")
+        self.assertTrue(RegistroAuditoria.objects.filter(accion="COBRO_ANULADO").exists())
+        # un cajero no puede anular
+        self.assertEqual(self.cajero.post(f"/ventas/{self.v['id']}/anular_cobro/", {"numero": 1, "motivo": "xxx"}, format="json").status_code, 403)
+
+    def test_anular_cobro_quitando_productos_repone_stock_y_baja_el_total(self):
+        self._pagar([{"detalle": self.d_jugo, "cantidad": 1}])
+        r = self.dueno.post(f"/ventas/{self.v['id']}/anular_cobro/",
+                            {"numero": 1, "motivo": "no lo quiso", "quitar_productos": True}, format="json")
+        d = r.json()
+        self.assertEqual(Decimal(d["monto_total"]), Decimal("7.00"))
+        self.assertEqual([x["item"] for x in d["detalles"]], [self.item.id])
+
+    def test_reportes_solo_cuentan_ordenes_pagadas_y_informan_lo_por_cobrar(self):
+        rep = self.dueno.get("/reportes/resumen/?desde=2026-12-05&hasta=2026-12-05").json()
+        self.assertEqual(rep["totales"]["ordenes"], 0)
+        self.assertEqual(rep["por_cobrar"], {"cantidad": 1, "monto": 8.0})
+        self._pagar([{"detalle": self.d_papi, "cantidad": 2}])
+        rep = self.dueno.get("/reportes/resumen/?desde=2026-12-05&hasta=2026-12-05").json()
+        self.assertEqual(rep["totales"]["ordenes"], 0)       # sigue abierta
+        self.assertEqual(rep["por_cobrar"]["monto"], 1.0)
+        self._pagar()
+        rep = self.dueno.get("/reportes/resumen/?desde=2026-12-05&hasta=2026-12-05").json()
+        self.assertEqual(rep["totales"]["ordenes"], 1)
+        self.assertEqual(rep["totales"]["ingresos"], 8.0)
+        por = {m["clave"]: m["monto"] for m in rep["por_metodo_pago"]}
+        self.assertEqual(por, {"EFECTIVO": 8.0})
+
+    def test_anular_la_orden_con_cobros_repone_el_stock_una_sola_vez(self):
+        self._pagar([{"detalle": self.d_papi, "cantidad": 1}])
+        r = self.dueno.post(f"/ventas/{self.v['id']}/anular/", {"motivo": "error total"}, format="json")
+        self.assertEqual(r.status_code, 200, r.content)
+        self.assertTrue(r.json()["anulada"])
+
+    def test_filtro_cuentas_abiertas(self):
+        _venta(self.cajero, self.item)
+        r = self.dueno.get("/ventas/?page=1&cuenta=abierta").json()
+        self.assertEqual(r["count"], 1)
+
+
+class StockCuentaAbiertaTests(_Base):
+    def setUp(self):
+        super().setUp()
+        mp = MateriaPrima.objects.create(nombre="Pollo", unidad="KG", precio="2", stock_central="100")
+        Receta.objects.create(item=self.item, materia_prima=mp, cantidad="0.5")
+        self.inv = Inventario.objects.create(
+            franquicia_id=1, materia_prima=mp, cantidad_actual="10", umbral_minimo="1")
+        v = self.cajero.post("/ventas/", {
+            "fecha_venta": "2026-12-05", "abierta": True, "mesa": 1,
+            "detalles": [{"item": self.item.id, "cantidad": 4}]}, format="json").json()   # consume 2.0
+        self.v = v
+        self.det = v["detalles"][0]["id"]
+
+    def _stock(self):
+        self.inv.refresh_from_db()
+        return self.inv.cantidad_actual
+
+    def test_abrir_descuenta_stock(self):
+        self.assertEqual(self._stock(), Decimal("8.000"))
+
+    def test_quitar_productos_de_un_cobro_repone_solo_esos(self):
+        self.cajero.post(f"/ventas/{self.v['id']}/pagar/", {
+            "fecha": "2026-12-05", "metodo_pago": "EFECTIVO",
+            "items": [{"detalle": self.det, "cantidad": 1}]}, format="json")
+        self.dueno.post(f"/ventas/{self.v['id']}/anular_cobro/",
+                        {"numero": 1, "motivo": "no lo quiso", "quitar_productos": True}, format="json")
+        self.assertEqual(self._stock(), Decimal("8.500"))     # 1 producto = 0.5 repuesto
+
+    def test_anular_la_orden_despues_no_repone_dos_veces(self):
+        self.cajero.post(f"/ventas/{self.v['id']}/pagar/", {
+            "fecha": "2026-12-05", "metodo_pago": "EFECTIVO",
+            "items": [{"detalle": self.det, "cantidad": 1}]}, format="json")
+        self.dueno.post(f"/ventas/{self.v['id']}/anular_cobro/",
+                        {"numero": 1, "motivo": "no lo quiso", "quitar_productos": True}, format="json")
+        self.dueno.post(f"/ventas/{self.v['id']}/anular/", {"motivo": "error total"}, format="json")
+        self.assertEqual(self._stock(), Decimal("10.000"))    # vuelve al stock original exacto
